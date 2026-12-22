@@ -15,7 +15,8 @@ jobs:
           python-version: "3.11"
           cache: pip
       # Only what the GNN tests import; the CPU build of torch keeps the install small.
-      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      # torch 2.16 removed torch.jit.script, which torch_geometric 2.8.1 calls on import
+      - run: pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
       - run: pip install torch_geometric numpy pandas scikit-learn xgboost pytest
       - run: python -m pytest -q tests   # -m puts the repo root on sys.path, where gnn/ lives
 
