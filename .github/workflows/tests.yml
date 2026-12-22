@@ -19,6 +19,19 @@ jobs:
       - run: pip install torch_geometric numpy pandas scikit-learn xgboost pytest
       - run: python -m pytest -q tests   # -m puts the repo root on sys.path, where gnn/ lives
 
+  public-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: public_app/requirements.txt
+      # The versions Streamlit Community Cloud runs; the tests fake Databricks, so no secrets are needed
+      - run: pip install -r public_app/requirements.txt pytest
+      - run: pytest -q public_app/tests
+
   kedro:
     runs-on: ubuntu-latest
     defaults:
