@@ -5,6 +5,7 @@
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,15 @@ SESSION_LIMIT = 10
 RETRY_AFTER_FAILURE = timedelta(minutes=15)
 MAX_QUESTION_CHARS = 300
 MAX_ROWS = 1000
+# The SDK's start_conversation_and_wait backs off 1, 2, 3... seconds between checks, so an answer ready
+# at 12 s was only seen at ~17.5 s. Checking every half second costs a few cheap API calls, no compute.
+POLL_SECONDS = 0.5
+GENIE_TIMEOUT = timedelta(seconds=120)
+RUNNING_QUERY = {MessageStatus.PENDING_WAREHOUSE, MessageStatus.EXECUTING_QUERY}
+FINISHED = {MessageStatus.COMPLETED, MessageStatus.FAILED, MessageStatus.CANCELLED,
+            MessageStatus.QUERY_RESULT_EXPIRED}
+# PENDING_WAREHOUSE lasts about a second on a running warehouse; longer means it is starting up
+WAREHOUSE_STARTING_AFTER = 4
 SUGGESTIONS = [
     "What is the mean time to failure for each fault mode?",
     "Which dataset has the most variable engine life?",
@@ -49,6 +59,10 @@ NUMERIC_TYPES = {"BYTE", "SHORT", "INT", "LONG", "FLOAT", "DOUBLE", "DECIMAL"}
 
 class SetupError(Exception):
     """A configuration problem the app owner can fix; the message never contains secret values."""
+
+
+class GenieFailed(Exception):
+    """Genie answered but could not complete this question (a problem with the question, not the connection)."""
 
 
 def secrets_problem():
@@ -100,12 +114,15 @@ def to_df(response):
     return df
 
 
-def execute(sql, parameters=None, max_rows=None):
+def execute(sql, parameters=None, max_rows=None, wait=True):
+    """Run a statement. With wait=False it is submitted and runs on without the caller waiting for it."""
     client = get_client()
     response = client.statement_execution.execute_statement(
         statement=sql, warehouse_id=settings()["warehouse_id"], parameters=parameters,
-        row_limit=max_rows, wait_timeout="50s",
+        row_limit=max_rows, wait_timeout="50s" if wait else "0s",
     )
+    if not wait:
+        return response
     # A cold warehouse can take longer than the 50-second synchronous wait
     while response.status.state in (StatementState.PENDING, StatementState.RUNNING):
         time.sleep(1)
@@ -154,20 +171,37 @@ def owner_detail(e):
     return str(e) if isinstance(e, SetupError) else f"{type(e).__name__}: {str(e)[:200]}"
 
 
-def ask(question):
+def warm_up(client, warehouse_id):
+    """Submit SELECT 1 without waiting, so a stopped warehouse starts while Genie is still writing SQL.
+    Genie needs the warehouse a few seconds later anyway, so this adds no compute time."""
+    try:
+        client.statement_execution.execute_statement(statement="SELECT 1", warehouse_id=warehouse_id, wait_timeout="0s")
+    except Exception:
+        pass  # only a head start; Genie starts the warehouse itself if this fails
+
+
+def ask(question, show=None):
     """Check the daily limit, then answer. Returns None when the question can't be asked."""
     state = shared_state()
     try:
-        used = questions_used_today()
+        client = get_client()
+        if state["day"] != utc_today():
+            # First question today since the app started: read the count from the log once (this also
+            # wakes the warehouse). After that this process counts questions itself, so later questions
+            # skip a round trip to the warehouse before Genie starts.
+            state["used"], state["day"] = questions_used_today(), utc_today()
+        else:
+            threading.Thread(target=warm_up, args=(client, settings()["warehouse_id"]), daemon=True).start()
     except Exception as e:
         state["failed_at"], state["error"] = time.time(), owner_detail(e)
         return None
     state["failed_at"] = None
-    state["day"], state["used"] = utc_today(), used
-    if used >= DAILY_LIMIT:
+    if state["used"] >= DAILY_LIMIT:
         return None
-    record = answer(question)
-    state["used"] = used + 1
+    state["used"] += 1  # counted before answering, so two visitors asking at once can't both take the last one
+    record = answer(question, show)
+    if record.pop("outage", False):
+        state["failed_at"], state["error"] = time.time(), record.get("detail")
     return record
 
 
@@ -180,15 +214,27 @@ def log_question(question, status, sql, row_count, latency_ms):
         StatementParameterListItem(name="row_count", value=None if row_count is None else str(row_count), type="INT"),
         StatementParameterListItem(name="latency_ms", value=str(latency_ms), type="INT"),
     ]
+    # Submitted without waiting: the visitor sees the answer while the insert finishes on the warehouse
     execute(f"INSERT INTO {QUESTION_LOG} (asked_at, session_id, question, status, generated_sql, row_count, latency_ms) "
             "VALUES (current_timestamp(), :session_id, :question, :status, :generated_sql, :row_count, :latency_ms)",
-            parameters=params)
+            parameters=params, wait=False)
 
 
-def ask_genie(question):
-    """Send one question to the Genie space and wait for its answer."""
-    return get_client().genie.start_conversation_and_wait(
-        settings()["genie_space_id"], question, timeout=timedelta(seconds=120))
+def query_attachment(message):
+    return next((a for a in message.attachments or [] if a.query and a.query.query), None)
+
+
+def stage_text(status, has_rows, seconds_in_status):
+    """What the visitor is waiting on, from Genie's message status."""
+    if has_rows:
+        return "Got the rows. Genie is writing a summary"
+    if status == MessageStatus.PENDING_WAREHOUSE and seconds_in_status > WAREHOUSE_STARTING_AFTER:
+        return "Starting the SQL warehouse, which sleeps when nobody is asking"
+    if status in RUNNING_QUERY:
+        return "Running the query"
+    if status == MessageStatus.ASKING_AI:
+        return "Genie is writing SQL"
+    return "Genie is reading the metric views"
 
 
 def auto_chart(df):
@@ -207,67 +253,119 @@ def auto_chart(df):
     )
 
 
-def answer(question):
-    """Run one question end to end and return a record for the chat history."""
+def answer(question, show=None):
+    """Run one question end to end and return a record for the chat history.
+
+    Genie runs the query, then spends ~5 more seconds writing a summary of the rows. The rows are fetched
+    as soon as the query has run, so show(record, stage) can put the table on screen before the summary."""
     record = {"question": question, "text": "", "sql": None, "df": None, "suggestions": [], "error": None}
     start = time.time()
-    status, sql, row_count = "error", None, None
+    status, row_count = "error", None
     try:
-        message = ask_genie(question)
+        client, space = get_client(), settings()["genie_space_id"]
+        started = client.genie.start_conversation(space, question)
+        conversation_id, message_id = started.conversation_id, started.message_id
+        fetched = None  # which query's rows the record holds: Genie can rewrite a failed query and run it again
+        last_status, status_since = None, time.time()
+        while True:
+            message = client.genie.get_message(space, conversation_id, message_id)
+            if message.status != last_status:
+                last_status, status_since = message.status, time.time()
+            a = query_attachment(message)
+            key = a and (a.attachment_id, a.query.statement_id)
+            if a and key != fetched and message.status not in RUNNING_QUERY:
+                try:
+                    # Genie ran the query as the read-only service principal; this only reads its result
+                    result = client.genie.get_message_attachment_query_result(
+                        space, conversation_id, message_id, a.attachment_id)
+                    record["df"] = to_df(result.statement_response).head(MAX_ROWS)
+                    record["sql"], record["text"], fetched = a.query.query, a.query.description or "", key
+                except Exception:
+                    if message.status in FINISHED:
+                        raise
+                    # not finished yet, or failed and Genie is retrying: look again on the next check
+            if message.status in FINISHED:
+                break
+            if time.time() - start > GENIE_TIMEOUT.total_seconds():
+                raise TimeoutError(f"Genie took longer than {GENIE_TIMEOUT.seconds} seconds")
+            if show:
+                show(record, stage_text(message.status, record["df"] is not None, time.time() - status_since))
+            time.sleep(POLL_SECONDS)
         if message.status != MessageStatus.COMPLETED:
-            raise RuntimeError(message.error.error if message.error else message.status.value)
+            raise GenieFailed(message.error.error if message.error else message.status.value)
         texts = []
         for a in message.attachments or []:
             if a.text and a.text.content:
                 texts.append(a.text.content)
             if a.suggested_questions and a.suggested_questions.questions:
                 record["suggestions"] = a.suggested_questions.questions
-            if a.query and a.query.query and sql is None:
-                sql = a.query.query
-                if a.query.description:
-                    texts.append(a.query.description)
-                # Genie already ran the query as the read-only service principal; fetch its result
-                result = get_client().genie.get_message_attachment_query_result(
-                    settings()["genie_space_id"], message.conversation_id, message.message_id, a.attachment_id)
-                df = to_df(result.statement_response).head(MAX_ROWS)
-                record["sql"], record["df"] = sql, df
-                status, row_count = "ok", len(df)
+            if a.query and a.query.query and a.query.description:
+                texts.append(a.query.description)
         record["text"] = "\n\n".join(texts)
-        if sql is None:
-            status = "no_sql"
+        if record["df"] is not None:
+            status, row_count = "ok", len(record["df"])
+        else:
+            status, record["sql"] = "no_sql", None
     except Exception as e:
         record["error"] = "Something went wrong answering that question. Try rephrasing it."
         record["detail"] = str(e)[:300]
+        # A connection or login failure (DatabricksError is an OSError), or a timeout, turns questions off
+        # for a while; a question Genie couldn't answer does not
+        record["outage"] = isinstance(e, (OSError, SetupError))
+        record["df"] = record["sql"] = None
     finally:
         try:
-            log_question(question, status, sql, row_count, int((time.time() - start) * 1000))
+            log_question(question, status, record["sql"], row_count, int((time.time() - start) * 1000))
         except Exception:
             pass  # a failed log write should not hide the answer
         st.session_state.asked += 1
     return record
 
 
+def show_answer(r):
+    """Genie's answer: text, rows (with a chart when they suit one) and the SQL."""
+    if r["text"]:
+        st.write(r["text"])
+    if r["error"]:
+        st.error(r["error"])
+    if r["df"] is not None:
+        if r["df"].empty:
+            st.info("The query ran but returned no rows.")
+        else:
+            chart = auto_chart(r["df"])
+            if chart is not None:
+                st.altair_chart(chart, width="stretch")
+            st.dataframe(r["df"], hide_index=True, width="stretch")
+    if r["sql"]:
+        with st.expander("SQL generated by Genie"):
+            st.code(r["sql"], language="sql")
+
+
 def show_record(r):
     # One bordered card per question: the question as the card's heading, Genie's answer below it
     with st.container(border=True):
         st.markdown(f"**{r['question']}**")
-        if r["text"]:
-            st.write(r["text"])
-        if r["error"]:
-            st.error(r["error"])
-        if r["df"] is not None:
-            if r["df"].empty:
-                st.info("The query ran but returned no rows.")
-            else:
-                chart = auto_chart(r["df"])
-                if chart is not None:
-                    st.altair_chart(chart, width="stretch")
-                st.dataframe(r["df"], hide_index=True, width="stretch")
-        if r["sql"]:
-            with st.expander("SQL generated by Genie"):
-                st.code(r["sql"], language="sql")
+        show_answer(r)
         for s in r["suggestions"]:
             st.button(s, key=f"sugg-{uuid.uuid4()}", on_click=queue_question, args=(s,))
+
+
+def live_card(question):
+    """A card for the question being answered; returns the show(record, stage) callback that fills it in."""
+    with st.container(border=True):
+        st.markdown(f"**{question}**")
+        stage_slot, body_slot = st.empty(), st.empty()
+    start, drawn = time.time(), {"key": None}
+
+    def show(record, stage):
+        stage_slot.caption(f"{stage}... {time.time() - start:.0f} s")
+        key = (record["sql"], record["text"])  # redraw the rows only when they change, not on every check
+        if record["df"] is not None and key != drawn["key"]:
+            drawn["key"] = key
+            with body_slot.container():
+                show_answer(record)
+    show(dict(text="", sql=None, df=None, error=None), "Sending your question to Genie")
+    return show
 
 
 def queue_question(q):
@@ -327,14 +425,19 @@ with ask_tab:
 
     for r in st.session_state.history:
         show_record(r)
+    # The question being answered is drawn here, where its finished card will appear after the rerun
+    # (the chat input sits inline in a tab, so anything drawn after it would show below it)
+    live_slot = st.container()
 
     typed = st.chat_input("Ask about engine life, failures, sensors or health stages",
                           max_chars=MAX_QUESTION_CHARS, disabled=not can_ask)
     question = typed or st.session_state.pending
     st.session_state.pending = None
     if question and can_ask:
-        with st.spinner("Asking Genie..."):
-            record = ask(question.strip()[:MAX_QUESTION_CHARS])
+        question = question.strip()[:MAX_QUESTION_CHARS]
+        with live_slot:
+            show = live_card(question)
+        record = ask(question, show)
         if record is not None:
             st.session_state.history.append(record)
         st.rerun()  # shows the answer, or the notice for a failed connection or a used-up daily limit
